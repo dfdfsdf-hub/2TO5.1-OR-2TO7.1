@@ -56,6 +56,8 @@ class NormFC(nn.Module):
         self.combined = nn.Sequential(norm, fc)
 
     def forward(self, xb):
+        if torch.is_inference_mode_enabled() or not torch.is_grad_enabled():
+            return self.combined(xb)
         return checkpoint_sequential(self.combined, 1, xb, use_reentrant=False)
 
 
