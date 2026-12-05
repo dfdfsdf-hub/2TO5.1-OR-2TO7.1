@@ -48,7 +48,7 @@ jobs:
       - name: Compile-check Python
         shell: pwsh
         run: |
-          python -c "from pathlib import Path; files=['web_mixer.py','separator/inference.py','separator/utils/model_utils.py','separator/utils/bandit_inference.py','separator/models/bandit_v2/tfmodel.py','separator/models/bandit_v2/bandsplit.py','separator/models/bandit_v2/maskestim.py','separator/models/bs_roformer/bs_roformer.py','separator/models/bs_roformer/attend.py']; [compile(Path(p).read_text(encoding='utf-8-sig'),p,'exec') for p in files]; print('Python syntax: PASS')"
+          python -c "from pathlib import Path; files=['web_mixer.py','separator/inference.py','separator/utils/model_utils.py','separator/utils/bandit_inference.py','separator/models/bandit_v2/tfmodel.py','separator/models/bandit_v2/bandsplit.py','separator/models/bandit_v2/maskestim.py','separator/models/bs_roformer/bs_roformer.py','separator/models/bs_roformer/bs_roformer_experimental.py','separator/models/bs_roformer/mel_band_roformer.py','separator/models/bs_roformer/mel_band_roformer_experimental.py','separator/models/bs_roformer/attend.py']; [compile(Path(p).read_text(encoding='utf-8-sig'),p,'exec') for p in files]; print('Python syntax: PASS')"
       - name: Validate optimization config
         shell: pwsh
         run: |
@@ -69,6 +69,9 @@ jobs:
             "separator/utils/bandit_inference.py",
             "separator/utils/model_utils.py",
             "separator/models/bs_roformer/bs_roformer.py",
+            "separator/models/bs_roformer/bs_roformer_experimental.py",
+            "separator/models/bs_roformer/mel_band_roformer.py",
+            "separator/models/bs_roformer/mel_band_roformer_experimental.py",
             "separator/models/bs_roformer/attend.py",
             "separator/models/bandit_v2/tfmodel.py",
             "separator/models/bandit_v2/bandsplit.py",
