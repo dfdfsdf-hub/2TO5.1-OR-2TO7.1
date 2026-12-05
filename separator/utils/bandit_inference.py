@@ -65,7 +65,7 @@ class BanditInferencePlan:
     padded_samples: int
 
 
-def _inference_geometry(config: Any) -> Tuple[int, int, int]:
+def _inference_geometry(config: Any, device: Any = None) -> Tuple[int, int, int]:
     """
     读取并校验 Bandit v2 的窗口、hop 与批大小参数。
     Read and validate the Bandit v2 window, hop, and batch-size parameters.
@@ -83,6 +83,22 @@ def _inference_geometry(config: Any) -> Tuple[int, int, int]:
     if hop_size <= 0:
         num_overlap = max(1, int(getattr(config.inference, "num_overlap", 8) or 8))
         hop_size = chunk_size // num_overlap
+    device_obj = torch.device(device) if device is not None else None
+    model_class = str(getattr(config, "cls", ""))
+    fast_profile = (
+        os.environ.get("SURROUND_PERF_PROFILE", "balanced").strip().lower() == "fast"
+        and device_obj is not None
+        and device_obj.type == "xpu"
+        and model_class in ("Bandit", "DBSTIGERAdapter")
+    )
+    if fast_profile:
+        sample_rate = int(getattr(config.audio, "sample_rate", 48000) or 48000)
+        fast_hop_seconds = float(os.environ.get("SURROUND_FAST_HOP_SECONDS", "4.0"))
+        if fast_hop_seconds <= 0:
+            raise ValueError("SURROUND_FAST_HOP_SECONDS must be greater than zero")
+        hop_size = int(round(fast_hop_seconds * sample_rate))
+
+    # Explicit per-run override takes precedence over the profile default.
     hop_seconds_override = os.environ.get("SURROUND_BANDIT_HOP_SECONDS", "").strip()
     if hop_seconds_override:
         seconds = float(hop_seconds_override)
@@ -90,7 +106,15 @@ def _inference_geometry(config: Any) -> Tuple[int, int, int]:
             raise ValueError("SURROUND_BANDIT_HOP_SECONDS must be greater than zero")
         sample_rate = int(getattr(config.audio, "sample_rate", 48000) or 48000)
         hop_size = int(round(seconds * sample_rate))
+
     batch_size = max(1, int(getattr(config.inference, "batch_size", 1) or 1))
+    if fast_profile:
+        batch_size = max(1, int(os.environ.get("SURROUND_FAST_BATCH_SIZE", "2")))
+    batch_override = os.environ.get("SURROUND_BATCH_SIZE", "").strip()
+    if batch_override:
+        batch_size = int(batch_override)
+    if batch_size <= 0:
+        raise ValueError("SURROUND_BATCH_SIZE must be a positive integer")
 
     if chunk_size <= 0:
         raise ValueError("Bandit v2 chunk_size must be a positive integer")
@@ -286,7 +310,9 @@ def _crop_and_package_results(
         raise RuntimeError("Bandit v2 overlap-add window sum is zero inside the output crop")
 
     estimates = result[..., crop_start:crop_end] / crop_window_sum.clamp_min(torch.finfo(torch.float32).eps)
-    separated = {stem: estimates[index].cpu().numpy() for index, stem in enumerate(stems)}
+    # Transfer the complete cropped tensor once instead of synchronizing once per stem.
+    estimates_numpy = estimates.detach().cpu().numpy()
+    separated = {stem: estimates_numpy[index] for index, stem in enumerate(stems)}
     for stem_audio in separated.values():
         np.nan_to_num(stem_audio, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     return separated
@@ -324,7 +350,7 @@ def demix_bandit_v2(
     mix_tensor = _prepare_mix_tensor(mix)
     device = torch.device(device)
     n_channels, n_samples = (int(mix_tensor.shape[0]), int(mix_tensor.shape[1]))
-    chunk_size, hop_size, batch_size = _inference_geometry(config)
+    chunk_size, hop_size, batch_size = _inference_geometry(config, device=device)
     plan = _build_inference_plan(n_samples, chunk_size, hop_size)
     setup_started = time.perf_counter()
 
@@ -341,16 +367,76 @@ def demix_bandit_v2(
     n_selected_frames = int(selected_frames.shape[0])
     stems = _resolve_stems(config, model)
 
-    # Hann 窗分子与实际重叠和分母都保留；除以分母可精确吸收离散边界处的微小误差。
-    # Both the Hann numerator and the actual overlap-sum denominator are retained;
-    # dividing by the denominator exactly absorbs tiny discrete boundary errors.
-    window = torch.hann_window(chunk_size, dtype=torch.float32)
-    result = torch.zeros((len(stems), n_channels, plan.padded_samples), dtype=torch.float32)
-    window_sum = torch.zeros(plan.padded_samples, dtype=torch.float32)
+    # Keep the accumulator on XPU for short clips to avoid copying every batch
+    # back to system memory. A hard memory budget keeps long films / surround
+    # mixes on the conservative CPU accumulation path.
+    profile_fast = os.environ.get("SURROUND_PERF_PROFILE", "balanced").strip().lower() == "fast"
+    overlap_mode = os.environ.get(
+        "SURROUND_XPU_OVERLAP_ADD",
+        "auto" if profile_fast else "off",
+    ).strip().lower()
+    if overlap_mode not in ("off", "auto", "on", "1", "true"):
+        raise ValueError("SURROUND_XPU_OVERLAP_ADD must be off, auto, or on")
+    overlap_bytes = (
+        len(stems) * n_channels * plan.padded_samples * 4
+        + plan.padded_samples * 4
+        + chunk_size * 4
+    )
+    max_overlap_mb = max(64, int(os.environ.get("SURROUND_XPU_OVERLAP_ADD_MAX_MB", "512")))
+    use_device_overlap_add = (
+        device.type == "xpu"
+        and overlap_mode in ("auto", "on", "1", "true")
+        and overlap_bytes <= max_overlap_mb * 1024 * 1024
+    )
+    if device.type == "xpu" and overlap_mode in ("auto", "on", "1", "true") and not use_device_overlap_add:
+        warnings.warn(
+            "XPU overlap-add disabled for this clip: estimated accumulator memory "
+            f"{overlap_bytes / (1024 * 1024):.1f} MiB exceeds the "
+            f"{max_overlap_mb} MiB safety budget. CPU accumulation will be used.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    accumulation_device = device if use_device_overlap_add else torch.device("cpu")
+    try:
+        # Hann numerator and overlap denominator use the same device and FP32.
+        window = torch.hann_window(chunk_size, dtype=torch.float32, device=accumulation_device)
+        result = torch.zeros(
+            (len(stems), n_channels, plan.padded_samples),
+            dtype=torch.float32,
+            device=accumulation_device,
+        )
+        window_sum = torch.zeros(
+            plan.padded_samples,
+            dtype=torch.float32,
+            device=accumulation_device,
+        )
+    except RuntimeError as allocation_error:
+        if not use_device_overlap_add:
+            raise
+        warnings.warn(
+            f"XPU overlap-add allocation failed; falling back to CPU accumulation: {allocation_error}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        if hasattr(torch.xpu, "empty_cache"):
+            torch.xpu.empty_cache()
+        use_device_overlap_add = False
+        accumulation_device = torch.device("cpu")
+        window = torch.hann_window(chunk_size, dtype=torch.float32)
+        result = torch.zeros((len(stems), n_channels, plan.padded_samples), dtype=torch.float32)
+        window_sum = torch.zeros(plan.padded_samples, dtype=torch.float32)
 
     inference_config = getattr(config, "inference", None)
     inference_amp = getattr(inference_config, "use_amp", getattr(config.training, "use_amp", True))
     use_xpu_gru_precompute = bool(getattr(inference_config, "xpu_gru_precompute", False))
+    if device.type == "xpu" and profile_fast:
+        # Fast profile A/B-tests native GRU + FP16 AMP as the baseline.
+        # The experimental FP32 fused-cell route remains available by explicit opt-in.
+        use_xpu_gru_precompute = (
+            os.environ.get("SURROUND_FAST_XPU_GRU_PRECOMPUTE", "0").strip().lower()
+            in ("1", "true", "on")
+        )
     use_amp = bool(getattr(inference_config, "xpu_use_amp", inference_amp)) if device.type == "xpu" else bool(inference_amp) and device.type == "cuda"
 
     if use_xpu_gru_precompute:
@@ -381,8 +467,10 @@ def demix_bandit_v2(
     setup_seconds = time.perf_counter() - setup_started
     frame_iter = range(0, n_selected_frames, batch_size)
     progress = tqdm(frame_iter, desc="Separation chunks", leave=False) if pbar else frame_iter
-    forward_copy_seconds = 0.0
-    overlap_add_seconds = 0.0
+    input_transfer_submit_seconds = 0.0
+    model_forward_submit_seconds = 0.0
+    output_transfer_seconds = 0.0
+    overlap_add_submit_seconds = 0.0
     inference_started = time.perf_counter()
 
     with (
@@ -392,34 +480,63 @@ def demix_bandit_v2(
     ):
         for batch_start in progress:
             batch_end = min(batch_start + batch_size, n_selected_frames)
-            forward_started = time.perf_counter()
+            transfer_started = time.perf_counter()
             batch = selected_frames[batch_start:batch_end].to(device, non_blocking=True)
+            input_transfer_submit_seconds += time.perf_counter() - transfer_started
+
+            model_started = time.perf_counter()
             output = model(batch)
             expected_shape = (batch_end - batch_start, len(stems), n_channels, chunk_size)
             _validate_model_output(output, expected_shape)
-            output_cpu = output.detach().float().cpu()
-            forward_copy_seconds += time.perf_counter() - forward_started
+            model_forward_submit_seconds += time.perf_counter() - model_started
+
+            if use_device_overlap_add:
+                output_for_accum = output.detach().float()
+            else:
+                output_transfer_started = time.perf_counter()
+                output_for_accum = output.detach().float().cpu()
+                output_transfer_seconds += time.perf_counter() - output_transfer_started
 
             overlap_started = time.perf_counter()
             for local_index in range(batch_end - batch_start):
                 frame_index = first_frame + batch_start + local_index
                 frame_start = frame_index * hop_size
                 frame_end = frame_start + chunk_size
-                result[..., frame_start:frame_end] += output_cpu[local_index] * window
+                result[..., frame_start:frame_end] += output_for_accum[local_index] * window
                 window_sum[frame_start:frame_end] += window
-            overlap_add_seconds += time.perf_counter() - overlap_started
+            overlap_add_submit_seconds += time.perf_counter() - overlap_started
 
+    # Synchronize once after the full loop so wall time includes queued XPU work
+    # without serializing every batch.
+    if device.type == "xpu":
+        torch.xpu.synchronize(device)
+    elif device.type == "cuda":
+        torch.cuda.synchronize(device)
     inference_seconds = time.perf_counter() - inference_started
+
+    finalize_started = time.perf_counter()
+    separated = _crop_and_package_results(result, window_sum, plan, n_samples, stems)
+    if device.type == "xpu":
+        torch.xpu.synchronize(device)
+    finalize_seconds = time.perf_counter() - finalize_started
+
     sample_rate = float(getattr(config.audio, "sample_rate", 48000) or 48000)
     duration_seconds = n_samples / sample_rate
-    realtime_factor = inference_seconds / duration_seconds if duration_seconds > 0 else 0.0
+    total_seconds = inference_seconds + finalize_seconds
+    realtime_factor = total_seconds / duration_seconds if duration_seconds > 0 else 0.0
     print(
         "[PERF] "
-        f"engine={getattr(config, 'cls', 'DnR')} channels={n_channels} frames={n_selected_frames} "
+        f"engine={getattr(config, 'cls', 'DnR')} profile={'fast' if profile_fast else 'balanced'} "
+        f"channels={n_channels} frames={n_selected_frames} "
         f"chunk_s={chunk_size / sample_rate:.2f} hop_s={hop_size / sample_rate:.2f} "
         f"batch={batch_size} amp={use_amp} amp_dtype={amp_dtype} "
-        f"gru_precompute={use_xpu_gru_precompute} setup_s={setup_seconds:.3f} "
-        f"forward_copy_s={forward_copy_seconds:.3f} overlap_add_s={overlap_add_seconds:.3f} "
-        f"inference_s={inference_seconds:.3f} realtime_factor={realtime_factor:.3f}x"
+        f"gru_precompute={use_xpu_gru_precompute} xpu_overlap_add={use_device_overlap_add} "
+        f"accumulator_mib={overlap_bytes / (1024 * 1024):.1f} "
+        f"setup_s={setup_seconds:.3f} input_transfer_submit_s={input_transfer_submit_seconds:.3f} "
+        f"model_forward_submit_s={model_forward_submit_seconds:.3f} "
+        f"output_transfer_s={output_transfer_seconds:.3f} "
+        f"overlap_add_submit_s={overlap_add_submit_seconds:.3f} "
+        f"inference_s={inference_seconds:.3f} finalize_s={finalize_seconds:.3f} "
+        f"total_s={total_seconds:.3f} realtime_factor={realtime_factor:.3f}x"
     )
-    return _crop_and_package_results(result, window_sum, plan, n_samples, stems)
+    return separated
