@@ -33,6 +33,7 @@ def once(fn):
     return inner
 
 print_once = once(print)
+_XPU_SDPA_LOGGED = False
 
 # main class
 
@@ -91,6 +92,13 @@ class Attend(nn.Module):
                     dropout_p=self.dropout if self.training else 0.
                 )
         else:
+            global _XPU_SDPA_LOGGED
+            if device.type == "xpu" and not _XPU_SDPA_LOGGED:
+                print(
+                    "[PERF] BS-Roformer attention=PyTorch SDPA "
+                    f"device=xpu dtype={q.dtype}; backend selected by PyTorch XPU dispatcher"
+                )
+                _XPU_SDPA_LOGGED = True
             out = F.scaled_dot_product_attention(
                 q, k, v,
                 dropout_p=self.dropout if self.training else 0.
