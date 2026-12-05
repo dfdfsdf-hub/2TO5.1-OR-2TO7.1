@@ -645,6 +645,12 @@ def separate_audio_internal(input_file, hardware_choice, mixer_session=None):  #
 
     error_lines = []
     child_env = os.environ.copy()
+    perf_profile = child_env.get("SURROUND_PERF_PROFILE", "balanced").strip().lower()
+    if perf_profile not in ("balanced", "fast"):
+        print(f"Unknown SURROUND_PERF_PROFILE={perf_profile!r}; falling back to balanced.")
+        perf_profile = "balanced"
+        child_env["SURROUND_PERF_PROFILE"] = "balanced"
+    print(f"[PERF] Requested separation profile: {perf_profile}")
     if hardware_choice == "1":
         child_env["SURROUND_REQUIRE_ACCELERATOR"] = "1"
     else:
