@@ -199,60 +199,88 @@ def demix(  # noqa: C901
             use_amp = False
             return model(batch_device)
 
+    def _forward_batch(batch_cpu: torch.Tensor) -> List[torch.Tensor]:
+        nonlocal transfer_seconds, forward_seconds
+        transfer_started = time.perf_counter()
+        batch_device = batch_cpu.to(device)
+        transfer_seconds += time.perf_counter() - transfer_started
+
+        forward_started = time.perf_counter()
+        output = _run_model(batch_device)
+        if not isinstance(output, torch.Tensor):
+            raise TypeError(
+                f"{model_type} inference must return a tensor, got {type(output).__name__}"
+            )
+        if output.shape[0] != int(batch_cpu.shape[0]):
+            raise RuntimeError(
+                f"{model_type} returned batch dimension {output.shape[0]}, "
+                f"expected {batch_cpu.shape[0]}"
+            )
+        outputs = [output[index] for index in range(output.shape[0])]
+        forward_seconds += time.perf_counter() - forward_started
+        return outputs
+
     def _flush_batch():
         nonlocal batch_size, transfer_seconds, forward_seconds
         nonlocal output_transfer_seconds, overlap_add_seconds, oom_batch_fallbacks
+        nonlocal use_xpu_accumulator, result, counter, windowing_array
 
         if not batch_data:
             return
 
-        # Keep chunk assembly on CPU and perform one transfer for the complete batch.
-        transfer_started = time.perf_counter()
         batch_cpu = torch.stack(batch_data, dim=0)
         try:
-            batch_device = batch_cpu.to(device)
-            transfer_seconds += time.perf_counter() - transfer_started
-
-            forward_started = time.perf_counter()
-            output = _run_model(batch_device)
-            if not isinstance(output, torch.Tensor):
-                raise TypeError(
-                    f"{model_type} inference must return a tensor, got {type(output).__name__}"
-                )
-            if output.shape[0] != len(batch_locations):
-                raise RuntimeError(
-                    f"{model_type} returned batch dimension {output.shape[0]}, "
-                    f"expected {len(batch_locations)}"
-                )
-            outputs = [output[index] for index in range(output.shape[0])]
-            forward_seconds += time.perf_counter() - forward_started
-
+            outputs = _forward_batch(batch_cpu)
         except RuntimeError as exc:
-            if not (xpu_fast and len(batch_data) > 1 and _is_xpu_oom(exc)):
+            if not (xpu_fast and _is_xpu_oom(exc)):
                 raise
-            oom_batch_fallbacks += 1
-            print(
-                f"[PERF] XPU batch_size={len(batch_data)} ran out of memory; "
-                "retrying these chunks one by one and using batch_size=1 afterwards."
-            )
-            try:
-                torch.xpu.synchronize(device)
-            except Exception:
-                pass
-            if hasattr(torch.xpu, "empty_cache"):
-                torch.xpu.empty_cache()
-            batch_size = 1
-            outputs = []
-            for cpu_part in batch_data:
-                transfer_started_single = time.perf_counter()
-                part_device = cpu_part.unsqueeze(0).to(device)
-                transfer_seconds += time.perf_counter() - transfer_started_single
-                forward_started_single = time.perf_counter()
-                single_output = _run_model(part_device)
-                if not isinstance(single_output, torch.Tensor) or single_output.shape[0] != 1:
-                    raise RuntimeError(f"{model_type} single-item retry returned an invalid output")
-                outputs.append(single_output[0])
-                forward_seconds += time.perf_counter() - forward_started_single
+
+            # If the result buffers themselves occupy XPU memory, evacuate them
+            # to CPU before retrying the same model batch. This gives a low-memory
+            # fallback even when batch_size has already reached one.
+            if use_xpu_accumulator:
+                print(
+                    "[PERF] XPU model OOM with device accumulation; moving overlap-add "
+                    "buffers to CPU and retrying on XPU."
+                )
+                try:
+                    torch.xpu.synchronize(device)
+                except Exception:
+                    pass
+                result = result.cpu()
+                counter = counter.cpu()
+                if mode == "generic":
+                    windowing_array = windowing_array.cpu()
+                use_xpu_accumulator = False
+                if hasattr(torch.xpu, "empty_cache"):
+                    torch.xpu.empty_cache()
+                try:
+                    outputs = _forward_batch(batch_cpu)
+                except RuntimeError as retry_exc:
+                    if not (len(batch_data) > 1 and _is_xpu_oom(retry_exc)):
+                        raise
+                    outputs = None
+            elif len(batch_data) > 1:
+                outputs = None
+            else:
+                raise
+
+            if outputs is None:
+                oom_batch_fallbacks += 1
+                print(
+                    f"[PERF] XPU batch_size={len(batch_data)} ran out of memory; "
+                    "retrying these chunks one by one and using batch_size=1 afterwards."
+                )
+                try:
+                    torch.xpu.synchronize(device)
+                except Exception:
+                    pass
+                if hasattr(torch.xpu, "empty_cache"):
+                    torch.xpu.empty_cache()
+                batch_size = 1
+                outputs = []
+                for cpu_part in batch_data:
+                    outputs.extend(_forward_batch(cpu_part.unsqueeze(0)))
 
         if not use_xpu_accumulator:
             output_transfer_started = time.perf_counter()
@@ -271,11 +299,7 @@ def demix(  # noqa: C901
                     window[:fade_size] = 1
                 if start + step >= mix.shape[1]:
                     window[-fade_size:] = 1
-                sample_output = (
-                    outputs_for_accumulation[j]
-                    if use_xpu_accumulator
-                    else outputs_for_accumulation[j]
-                )
+                sample_output = outputs_for_accumulation[j]
                 result[..., start : start + seg_len] += (
                     sample_output[..., :seg_len].float()
                     * window[..., :seg_len]
