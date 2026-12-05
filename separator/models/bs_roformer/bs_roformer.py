@@ -527,6 +527,11 @@ class BSRoformer(Module):
 
         device = raw_audio.device
 
+        # Activation checkpointing is a training-memory optimization. During
+        # inference there is no backward recomputation benefit, so use the
+        # direct modules even when the training config enables checkpointing.
+        use_checkpoint = self.use_torch_checkpoint and self.training and torch.is_grad_enabled()
+
         # defining whether model is loaded on MPS (MacOS GPU accelerator)
         x_is_mps = True if device.type == "mps" else False
 
@@ -560,7 +565,7 @@ class BSRoformer(Module):
 
         x = rearrange(stft_repr, 'b f t c -> b t (f c)')
 
-        if self.use_torch_checkpoint:
+        if use_checkpoint:
             x = checkpoint(self.band_split, x, use_reentrant=False)
         else:
             x = self.band_split(x)
@@ -574,7 +579,7 @@ class BSRoformer(Module):
                 linear_transformer, time_transformer, freq_transformer = transformer_block
 
                 x, ft_ps = pack([x], 'b * d')
-                if self.use_torch_checkpoint:
+                if use_checkpoint:
                     x = checkpoint(linear_transformer, x, use_reentrant=False)
                 else:
                     x = linear_transformer(x)
@@ -590,7 +595,7 @@ class BSRoformer(Module):
             x = rearrange(x, 'b t f d -> b f t d')
             x, ps = pack([x], '* t d')
 
-            if self.use_torch_checkpoint:
+            if use_checkpoint:
                 x = checkpoint(time_transformer, x, use_reentrant=False)
             else:
                 x = time_transformer(x)
@@ -599,7 +604,7 @@ class BSRoformer(Module):
             x = rearrange(x, 'b f t d -> b t f d')
             x, ps = pack([x], '* f d')
 
-            if self.use_torch_checkpoint:
+            if use_checkpoint:
                 x = checkpoint(freq_transformer, x, use_reentrant=False)
             else:
                 x = freq_transformer(x)
@@ -613,7 +618,7 @@ class BSRoformer(Module):
 
         num_stems = len(self.mask_estimators)
 
-        if self.use_torch_checkpoint:
+        if use_checkpoint:
             mask = torch.stack([checkpoint(fn, x, use_reentrant=False) for fn in self.mask_estimators], dim=1)
         else:
             mask = torch.stack([fn(x) for fn in self.mask_estimators], dim=1)
@@ -626,7 +631,11 @@ class BSRoformer(Module):
         # complex number multiplication
 
         stft_repr = torch.view_as_complex(stft_repr)
-        mask = torch.view_as_complex(mask)
+        # Autocast may emit FP16/BF16 real-imag mask pairs. Complex tensors
+        # require float32 components on the supported PyTorch path; keep the
+        # mask projection in mixed precision but perform complex reconstruction
+        # in FP32 for stable audio output.
+        mask = torch.view_as_complex(mask.float())
 
         stft_repr = stft_repr * mask
 
