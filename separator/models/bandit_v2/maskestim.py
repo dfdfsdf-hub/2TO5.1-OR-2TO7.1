@@ -101,7 +101,10 @@ class NormMLP(BaseNormMLP):
         # qb = self.hidden(qb)  # (batch, n_time, mlp_dim)
         # mb = self.output(qb)  # (batch, n_time, bandwidth * in_channels * reim)
 
-        mb = checkpoint_sequential(self.combined, 2, qb, use_reentrant=False)
+        if torch.is_inference_mode_enabled() or not torch.is_grad_enabled():
+            mb = self.combined(qb)
+        else:
+            mb = checkpoint_sequential(self.combined, 2, qb, use_reentrant=False)
         mb = self.reshape_output(mb)  # (batch, in_channels, bandwidth, n_time)
 
         return mb
