@@ -513,6 +513,10 @@ class BSRoformer(Module):
 
         device = raw_audio.device
 
+        # Activation checkpointing is for backward recomputation during training.
+        # Do not retain its wrapper overhead in inference mode.
+        use_checkpoint = self.use_torch_checkpoint and self.training and torch.is_grad_enabled()
+
         # defining whether model is loaded on MPS (MacOS GPU accelerator)
         x_is_mps = True if device.type == "mps" else False
 
@@ -545,7 +549,7 @@ class BSRoformer(Module):
 
         x = rearrange(stft_repr, 'b f t c -> b t (f c)')
 
-        if self.use_torch_checkpoint:
+        if use_checkpoint:
             x = checkpoint(self.band_split, x, use_reentrant=False)
         else:
             x = self.band_split(x)
@@ -568,7 +572,7 @@ class BSRoformer(Module):
                 linear_transformer, time_transformer, freq_transformer = transformer_block
 
                 x, ft_ps = pack([x], 'b * d')
-                if self.use_torch_checkpoint:
+                if use_checkpoint:
                     x = checkpoint(linear_transformer, x, use_reentrant=False)
                 else:
                     x = linear_transformer(x)
@@ -584,7 +588,7 @@ class BSRoformer(Module):
             x = rearrange(x, 'b t f d -> b f t d')
             x, ps = pack([x], '* t d')
 
-            if self.use_torch_checkpoint:
+            if use_checkpoint:
                 x, next_time_v_residual = checkpoint(time_transformer, x, time_v_residual, use_reentrant=False)
             else:
                 x, next_time_v_residual = time_transformer(x, value_residual=time_v_residual)
@@ -594,7 +598,7 @@ class BSRoformer(Module):
             x = rearrange(x, 'b f t d -> b t f d')
             x, ps = pack([x], '* f d')
 
-            if self.use_torch_checkpoint:
+            if use_checkpoint:
                 x, next_freq_v_residual = checkpoint(freq_transformer, x, freq_v_residual, use_reentrant=False)
             else:
                 x, next_freq_v_residual = freq_transformer(x, value_residual=freq_v_residual)
@@ -613,7 +617,7 @@ class BSRoformer(Module):
 
         num_stems = len(self.mask_estimators)
 
-        if self.use_torch_checkpoint:
+        if use_checkpoint:
             mask = torch.stack([checkpoint(fn, x, use_reentrant=False) for fn in self.mask_estimators], dim=1)
         else:
             mask = torch.stack([fn(x) for fn in self.mask_estimators], dim=1)
@@ -626,7 +630,8 @@ class BSRoformer(Module):
         # complex number multiplication
 
         stft_repr = torch.view_as_complex(stft_repr)
-        mask = torch.view_as_complex(mask)
+        # Keep complex reconstruction components in FP32 under mixed precision.
+        mask = torch.view_as_complex(mask.float())
 
         stft_repr = stft_repr * mask
 
