@@ -552,6 +552,7 @@ def demix_bandit_v2(
                 except RuntimeError as exc:
                     if not (device.type == "xpu" and _is_xpu_oom(exc)):
                         raise
+                    oom_error = exc
 
                     # Free the long-lived overlap buffers before reducing the
                     # inference batch. This fallback also covers a single-frame
@@ -575,12 +576,13 @@ def demix_bandit_v2(
                             torch.xpu.empty_cache()
                         try:
                             _process_batch(batch_start, batch_end)
+                            oom_error = None
                         except RuntimeError as retry_exc:
-                            if not (batch_end - batch_start > 1 and _is_xpu_oom(retry_exc)):
+                            if not _is_xpu_oom(retry_exc):
                                 raise
-                            exc = retry_exc
+                            oom_error = retry_exc
 
-                    if _is_xpu_oom(exc) and batch_end - batch_start > 1:
+                    if oom_error is not None and _is_xpu_oom(oom_error) and batch_end - batch_start > 1:
                         oom_batch_fallbacks += 1
                         warnings.warn(
                             f"XPU batch_size={batch_end - batch_start} ran out of memory; "
@@ -597,8 +599,8 @@ def demix_bandit_v2(
                         batch_size = 1
                         for single_start in range(batch_start, batch_end):
                             _process_batch(single_start, single_start + 1)
-                    elif _is_xpu_oom(exc):
-                        raise
+                    elif oom_error is not None and _is_xpu_oom(oom_error):
+                        raise oom_error
 
                 if progress:
                     progress.update(batch_end - batch_start)
