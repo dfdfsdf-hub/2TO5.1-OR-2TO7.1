@@ -2,11 +2,12 @@ name: Build Performance Optimization Patch
 
 on:
   push:
-    branches: [feature/intel-xpu]
+    branches: [feature/intel-xpu, feature/intel-xpu-fast-profile]
     paths:
       - "web_mixer.py"
       - "separator/inference.py"
       - "separator/utils/bandit_inference.py"
+      - "separator/models/bandit_v2/**"
       - "separator/configs/dbs_tiger_dnr_config.yaml"
       - "separator/configs/bandit_v2_multi_config.yaml"
       - "frontend/**"
@@ -45,7 +46,7 @@ jobs:
       - name: Compile-check Python
         shell: pwsh
         run: |
-          python -c "from pathlib import Path; files=['web_mixer.py','separator/inference.py','separator/utils/bandit_inference.py']; [compile(Path(p).read_text(encoding='utf-8-sig'),p,'exec') for p in files]; print('Python syntax: PASS')"
+          python -c "from pathlib import Path; files=['web_mixer.py','separator/inference.py','separator/utils/bandit_inference.py','separator/models/bandit_v2/tfmodel.py','separator/models/bandit_v2/bandsplit.py','separator/models/bandit_v2/maskestim.py']; [compile(Path(p).read_text(encoding='utf-8-sig'),p,'exec') for p in files]; print('Python syntax: PASS')"
       - name: Validate optimization config
         shell: pwsh
         run: |
@@ -62,6 +63,9 @@ jobs:
             "web_mixer.py",
             "separator/inference.py",
             "separator/utils/bandit_inference.py",
+            "separator/models/bandit_v2/tfmodel.py",
+            "separator/models/bandit_v2/bandsplit.py",
+            "separator/models/bandit_v2/maskestim.py",
             "separator/configs/dbs_tiger_dnr_config.yaml",
             "separator/configs/bandit_v2_multi_config.yaml"
           )
@@ -95,13 +99,27 @@ jobs:
           - DBS-TIGER enables XPU FP16 autocast for local testing.
           - Bandit v2 tries the version-gated XPU GRU optimization; unavailable operators
             fall back to the configured XPU FP16 policy.
-          - Bandit v2 defaults to 2-second hop. A quality-first A/B test can use
-            SURROUND_BANDIT_HOP_SECONDS=1 in the same terminal before start.bat.
-          - The 2-second hop trades overlap redundancy for speed; verify transition quality.
+          PROFILES:
+          - Default is Balanced; it preserves the existing configuration.
+          - To opt into the XPU Fast profile from PowerShell:
+              $env:SURROUND_PERF_PROFILE = "fast"
+              .\start.bat
+          - To return to Balanced in the same terminal:
+              Remove-Item Env:SURROUND_PERF_PROFILE -ErrorAction SilentlyContinue
+          - Fast profile applies only on Intel XPU and only to Bandit v2 / DBS-TIGER:
+            batch_size=2, 4-second hop, and budget-limited XPU overlap-add (default cap 512 MiB).
+          - Set SURROUND_FAST_BATCH_SIZE or SURROUND_FAST_HOP_SECONDS to override those defaults.
+          - Set SURROUND_XPU_OVERLAP_ADD=off to disable XPU accumulation; set
+            SURROUND_XPU_OVERLAP_ADD_MAX_MB to adjust its memory budget.
+          - Fast profile disables the experimental fused GRU by default and benchmarks
+            native GRU + FP16 AMP. Set SURROUND_FAST_XPU_GRU_PRECOMPUTE=1 to opt in.
+          - Bandit v2 inference bypasses activation-checkpoint wrappers when gradients are off.
 
-          GitHub Actions checks Python syntax and frontend build. Hosted Actions workers
-          have no Intel Arc device; real speed, FP16 stability and audio quality must be
-          validated on the target laptop.
+          The larger hop reduces overlap and can affect boundary quality. Compare speech,
+          music transients, explosions, and scene transitions before using Fast for final work.
+          GitHub Actions checks Python syntax, frontend build, and the generated installer
+          under Windows PowerShell 5.1. Hosted Actions workers do not have Intel Arc hardware;
+          real speed, FP16 stability and audio quality must be validated on the target laptop.
           "@
           Set-Content -LiteralPath (Join-Path $packageRoot "README.txt") -Value $readme -Encoding UTF8
 
