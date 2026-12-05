@@ -112,7 +112,7 @@ jobs:
           PROFILES:
           - Default is Balanced; it preserves the existing configuration.
           - To opt into the XPU Fast profile from PowerShell:
-              $env:SURROUND_PERF_PROFILE = "fast"
+              `$env:SURROUND_PERF_PROFILE = "fast"
               .\start.bat
           - To return to Balanced in the same terminal:
               Remove-Item Env:SURROUND_PERF_PROFILE -ErrorAction SilentlyContinue
