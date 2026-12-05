@@ -194,8 +194,7 @@ def demix(  # noqa: C901
             transfer_seconds += time.perf_counter() - transfer_started
 
             forward_started = time.perf_counter()
-            with use_amp_context:
-                output = model(batch_device)
+            output = model(batch_device)
             if not isinstance(output, torch.Tensor):
                 raise TypeError(
                     f"{model_type} inference must return a tensor, got {type(output).__name__}"
@@ -229,8 +228,7 @@ def demix(  # noqa: C901
                 part_device = cpu_part.unsqueeze(0).to(device)
                 transfer_seconds += time.perf_counter() - transfer_started_single
                 forward_started_single = time.perf_counter()
-                with use_amp_context:
-                    single_output = model(part_device)
+                single_output = model(part_device)
                 if not isinstance(single_output, torch.Tensor) or single_output.shape[0] != 1:
                     raise RuntimeError(f"{model_type} single-item retry returned an invalid output")
                 outputs.append(single_output[0])
