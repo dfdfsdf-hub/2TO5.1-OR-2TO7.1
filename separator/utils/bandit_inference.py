@@ -471,48 +471,141 @@ def demix_bandit_v2(
         elif dtype_name != "float16":
             warnings.warn(f"Unknown xpu_amp_dtype={dtype_name!r}; falling back to float16", RuntimeWarning)
 
-    amp_context = get_autocast_context(device, enabled=use_amp, dtype=amp_dtype)
     setup_seconds = time.perf_counter() - setup_started
-    frame_iter = range(0, n_selected_frames, batch_size)
-    progress = tqdm(frame_iter, desc="Separation chunks", leave=False) if pbar else frame_iter
     input_transfer_submit_seconds = 0.0
     model_forward_submit_seconds = 0.0
     output_transfer_seconds = 0.0
     overlap_add_submit_seconds = 0.0
+    oom_batch_fallbacks = 0
+    amp_fallback_used = False
     inference_started = time.perf_counter()
 
-    with (
-        xpu_gru_precompute_context(enabled=use_xpu_gru_precompute),
-        torch.inference_mode(),
-        amp_context,
-    ):
-        for batch_start in progress:
-            batch_end = min(batch_start + batch_size, n_selected_frames)
-            transfer_started = time.perf_counter()
-            batch = selected_frames[batch_start:batch_end].to(device, non_blocking=True)
-            input_transfer_submit_seconds += time.perf_counter() - transfer_started
+    def _is_xpu_oom(error: RuntimeError) -> bool:
+        message = str(error).lower()
+        return device.type == "xpu" and any(
+            marker in message
+            for marker in ("out of memory", "memory allocation", "allocation failed")
+        )
 
-            model_started = time.perf_counter()
-            output = model(batch)
-            expected_shape = (batch_end - batch_start, len(stems), n_channels, chunk_size)
-            _validate_model_output(output, expected_shape)
-            model_forward_submit_seconds += time.perf_counter() - model_started
+    def _forward_model(batch: torch.Tensor) -> torch.Tensor:
+        nonlocal use_amp, amp_fallback_used
+        try:
+            with get_autocast_context(device, enabled=use_amp, dtype=amp_dtype):
+                return model(batch)
+        except RuntimeError as exc:
+            if not (device.type == "xpu" and use_amp and not _is_xpu_oom(exc)):
+                raise
+            warnings.warn(
+                f"{getattr(config, 'cls', 'DnR')} XPU AMP forward failed; retrying in FP32: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            try:
+                torch.xpu.synchronize(device)
+            except Exception:
+                pass
+            use_amp = False
+            amp_fallback_used = True
+            return model(batch)
 
-            if use_device_overlap_add:
-                output_for_accum = output.detach().float()
-            else:
-                output_transfer_started = time.perf_counter()
-                output_for_accum = output.detach().float().cpu()
-                output_transfer_seconds += time.perf_counter() - output_transfer_started
+    def _process_batch(batch_start: int, batch_end: int) -> None:
+        nonlocal input_transfer_submit_seconds, model_forward_submit_seconds
+        nonlocal output_transfer_seconds, overlap_add_submit_seconds
 
-            overlap_started = time.perf_counter()
-            for local_index in range(batch_end - batch_start):
-                frame_index = first_frame + batch_start + local_index
-                frame_start = frame_index * hop_size
-                frame_end = frame_start + chunk_size
-                result[..., frame_start:frame_end] += output_for_accum[local_index] * window
-                window_sum[frame_start:frame_end] += window
-            overlap_add_submit_seconds += time.perf_counter() - overlap_started
+        transfer_started = time.perf_counter()
+        batch = selected_frames[batch_start:batch_end].to(device, non_blocking=True)
+        input_transfer_submit_seconds += time.perf_counter() - transfer_started
+
+        model_started = time.perf_counter()
+        output = _forward_model(batch)
+        expected_shape = (batch_end - batch_start, len(stems), n_channels, chunk_size)
+        _validate_model_output(output, expected_shape)
+        model_forward_submit_seconds += time.perf_counter() - model_started
+
+        if use_device_overlap_add:
+            output_for_accum = output.detach().float()
+        else:
+            output_transfer_started = time.perf_counter()
+            output_for_accum = output.detach().float().cpu()
+            output_transfer_seconds += time.perf_counter() - output_transfer_started
+
+        overlap_started = time.perf_counter()
+        for local_index in range(batch_end - batch_start):
+            frame_index = first_frame + batch_start + local_index
+            frame_start = frame_index * hop_size
+            frame_end = frame_start + chunk_size
+            result[..., frame_start:frame_end] += output_for_accum[local_index] * window
+            window_sum[frame_start:frame_end] += window
+        overlap_add_submit_seconds += time.perf_counter() - overlap_started
+
+    progress = tqdm(total=n_selected_frames, desc="Separation chunks", leave=False) if pbar else None
+    try:
+        with (
+            xpu_gru_precompute_context(enabled=use_xpu_gru_precompute),
+            torch.inference_mode(),
+        ):
+            batch_start = 0
+            while batch_start < n_selected_frames:
+                batch_end = min(batch_start + batch_size, n_selected_frames)
+                try:
+                    _process_batch(batch_start, batch_end)
+                except RuntimeError as exc:
+                    if not (device.type == "xpu" and _is_xpu_oom(exc)):
+                        raise
+
+                    # Free the long-lived overlap buffers before reducing the
+                    # inference batch. This fallback also covers a single-frame
+                    # OOM caused by the accumulator rather than model activations.
+                    if use_device_overlap_add:
+                        warnings.warn(
+                            "XPU DnR inference ran out of memory with device overlap-add; "
+                            "moving overlap buffers to CPU and retrying.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        try:
+                            torch.xpu.synchronize(device)
+                        except Exception:
+                            pass
+                        result = result.cpu()
+                        window_sum = window_sum.cpu()
+                        window = window.cpu()
+                        use_device_overlap_add = False
+                        if hasattr(torch.xpu, "empty_cache"):
+                            torch.xpu.empty_cache()
+                        try:
+                            _process_batch(batch_start, batch_end)
+                        except RuntimeError as retry_exc:
+                            if not (batch_end - batch_start > 1 and _is_xpu_oom(retry_exc)):
+                                raise
+                            exc = retry_exc
+
+                    if _is_xpu_oom(exc) and batch_end - batch_start > 1:
+                        oom_batch_fallbacks += 1
+                        warnings.warn(
+                            f"XPU batch_size={batch_end - batch_start} ran out of memory; "
+                            "retrying its chunks individually and using batch_size=1 afterwards.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        try:
+                            torch.xpu.synchronize(device)
+                        except Exception:
+                            pass
+                        if hasattr(torch.xpu, "empty_cache"):
+                            torch.xpu.empty_cache()
+                        batch_size = 1
+                        for single_start in range(batch_start, batch_end):
+                            _process_batch(single_start, single_start + 1)
+                    elif _is_xpu_oom(exc):
+                        raise
+
+                if progress:
+                    progress.update(batch_end - batch_start)
+                batch_start = batch_end
+    finally:
+        if progress:
+            progress.close()
 
     # Synchronize once after the full loop so wall time includes queued XPU work
     # without serializing every batch.
