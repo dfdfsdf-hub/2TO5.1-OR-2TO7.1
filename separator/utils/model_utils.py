@@ -33,164 +33,318 @@ def demix(  # noqa: C901
     config: ConfigDict, model: torch.nn.Module, mix: torch.Tensor, device: torch.device, model_type: str, pbar: bool = False
 ) -> Union[Dict[str, np.ndarray], np.ndarray]:
     """
-    Perform audio source separation with a given model.
+    General chunked inference path for the registered non-DnR-specialized models.
 
-    Supports both Demucs-specific and generic processing modes, including
-    overlapping chunk-based inference with optional progress bar display.
-    Handles padding, fading, and batching to reduce artifacts during separation.
-    Bandit v2 is dispatched to a dedicated Hann-windowed overlap-add implementation.
-
-    Args:
-        config (ConfigDict): Configuration object with audio and inference
-            parameters (chunk size, overlap, batch size, etc.).
-        model (torch.nn.Module): Source separation model for inference.
-        mix (torch.Tensor): Input audio tensor of shape (channels, time).
-        device (torch.device): Device on which to run inference (CPU or CUDA).
-        model_type (str): Type of model (e.g., 'htdemucs', 'mdx23c') that
-            determines processing mode.
-        pbar (bool, optional): If True, show a progress bar during chunk
-            processing. Defaults to False.
-
-    Returns:
-        Union[Dict[str, np.ndarray], np.ndarray]:
-            - Dictionary mapping instrument names to separated waveforms if
-              multiple instruments are predicted.
-            - NumPy array of separated audio if only a single instrument is
-              present (Demucs mode).
+    Fast profile applies the same safe infrastructure to BS-RoFormer, MDX23C,
+    HTDemucs, SCNet, Apollo, Conformer, and other models routed through this
+    function: batched CPU-to-XPU transfer, optional budgeted XPU accumulation,
+    XPU AMP policy, OOM batch fallback, and stage telemetry. Model chunk and
+    overlap geometry remains config-driven; this function never imposes a
+    generic hop size on architectures whose boundary protocol differs.
     """
+    import time
 
     should_print = not dist.is_initialized() or dist.get_rank() == 0
-
-    # as_tensor 可避免输入已经是张量时产生不必要的复制警告。
-    # as_tensor avoids an unnecessary-copy warning when the input is already a tensor.
     mix = torch.as_tensor(mix, dtype=torch.float32)
 
-    # Bandit v2 的字典式模型接口与影视剧长音频边界要求不同于 RoFormer，
-    # 因此使用上游风格的 Hann 窗重叠相加专用路径。DBS-TIGER 与 SFC-LoCoformer
-    # 通过各自适配器遵守相同的张量接口，复用同一分块引擎。
-    # Bandit v2 has a dictionary-style model interface and stricter boundary
-    # requirements for long cinematic audio, so it uses a dedicated upstream-style
-    # Hann-windowed overlap-add path. DBS-TIGER and SFC-LoCoformer follow the same
-    # tensor interface through their adapters and reuse the same chunking engine.
+    # DnR models with dictionary/overlap-add semantics retain their dedicated engine.
     if model_type in ("bandit_v2", "dbs_tiger", "sfc_locoformer"):
         from .bandit_inference import demix_bandit_v2
 
         return demix_bandit_v2(config, model, mix, device, pbar=pbar and should_print)
 
-    if model_type == "htdemucs":
-        mode = "demucs"
-    else:
-        mode = "generic"
-    # Define processing parameters based on the mode
+    device = torch.device(device)
+    profile_fast = os.environ.get("SURROUND_PERF_PROFILE", "balanced").strip().lower() == "fast"
+    xpu_fast = profile_fast and device.type == "xpu"
+
+    mode = "demucs" if model_type == "htdemucs" else "generic"
     if mode == "demucs":
-        chunk_size = config.training.samplerate * config.training.segment
+        chunk_size = int(config.training.samplerate * config.training.segment)
         num_instruments = len(config.training.instruments)
-        num_overlap = config.inference.num_overlap
+        num_overlap = int(config.inference.num_overlap)
         step = chunk_size // num_overlap
     else:
         if "chunk_size" in config.inference:
-            chunk_size = config.inference.chunk_size
+            chunk_size = int(config.inference.chunk_size)
         else:
-            chunk_size = config.audio.chunk_size
+            chunk_size = int(config.audio.chunk_size)
         num_instruments = len(prefer_target_instrument(config))
-        num_overlap = config.inference.num_overlap
-
+        num_overlap = int(config.inference.num_overlap)
         fade_size = chunk_size // 10
         step = chunk_size // num_overlap
         border = chunk_size - step
-        length_init = mix.shape[-1]
+        length_init = int(mix.shape[-1])
         windowing_array = _getWindowingArray(chunk_size, fade_size)
-        # Add padding for generic mode to handle edge artifacts
         if length_init > 2 * border and border > 0:
             mix = nn.functional.pad(mix, (border, border), mode="reflect")
 
-    batch_size = config.inference.batch_size
+    if chunk_size <= 0 or step <= 0 or num_instruments <= 0:
+        raise ValueError(
+            f"Invalid inference geometry for {model_type}: "
+            f"chunk_size={chunk_size}, step={step}, stems={num_instruments}"
+        )
 
-    use_amp = getattr(config.training, "use_amp", True)
+    configured_batch_size = max(1, int(getattr(config.inference, "batch_size", 1) or 1))
+    batch_size = configured_batch_size
+    if xpu_fast:
+        batch_size = max(1, int(os.environ.get("SURROUND_FAST_BATCH_SIZE", "2")))
+    batch_override = os.environ.get("SURROUND_BATCH_SIZE", "").strip()
+    if batch_override:
+        batch_size = int(batch_override)
+    if batch_size <= 0:
+        raise ValueError("SURROUND_BATCH_SIZE must be a positive integer")
 
-    with get_autocast_context(device, enabled=use_amp):
-        with torch.inference_mode():
-            # Initialize result and counter tensors
-            req_shape = (num_instruments,) + mix.shape
-            result = torch.zeros(req_shape, dtype=torch.float32)
-            counter = torch.zeros(req_shape, dtype=torch.float32)
+    inference_started = time.perf_counter()
+    use_amp = bool(getattr(config.training, "use_amp", True))
+    amp_dtype = torch.float16
+    if xpu_fast:
+        use_amp = os.environ.get("SURROUND_FAST_XPU_AMP", "1").strip().lower() in ("1", "true", "yes", "on")
+        dtype_name = os.environ.get("SURROUND_FAST_XPU_AMP_DTYPE", "float16").strip().lower()
+        if dtype_name == "bfloat16":
+            amp_dtype = torch.bfloat16
+        elif dtype_name != "float16":
+            raise ValueError("SURROUND_FAST_XPU_AMP_DTYPE must be float16 or bfloat16")
 
-            i = 0
-            batch_data = []
-            batch_locations = []
-            if pbar and should_print:
-                progress_bar = tqdm(total=mix.shape[1], desc="Processing audio chunks", leave=False)
+    # For generic overlap-add the window counter is identical for all stems.
+    # A single counter plane is mathematically equivalent and saves substantial memory.
+    req_shape = (num_instruments,) + tuple(mix.shape)
+    counter_shape = (1,) + tuple(mix.shape)
+    accumulator_bytes = (
+        int(np.prod(req_shape)) + int(np.prod(counter_shape)) + int(chunk_size)
+    ) * 4
+
+    overlap_mode = os.environ.get(
+        "SURROUND_XPU_OUTPUT_ACCUMULATOR",
+        "auto" if xpu_fast else "off",
+    ).strip().lower()
+    if overlap_mode not in ("off", "auto", "on", "1", "true"):
+        raise ValueError("SURROUND_XPU_OUTPUT_ACCUMULATOR must be off, auto, or on")
+    max_accumulator_mb = max(64, int(os.environ.get("SURROUND_XPU_OUTPUT_MAX_MB", "512")))
+    use_xpu_accumulator = (
+        xpu_fast
+        and overlap_mode in ("auto", "on", "1", "true")
+        and accumulator_bytes <= max_accumulator_mb * 1024 * 1024
+    )
+    if xpu_fast and overlap_mode in ("auto", "on", "1", "true") and not use_xpu_accumulator:
+        print(
+            "[PERF] XPU output accumulator disabled by memory budget: "
+            f"{accumulator_bytes / (1024 * 1024):.1f} MiB > {max_accumulator_mb} MiB; "
+            "using CPU accumulation."
+        )
+
+    accumulation_device = device if use_xpu_accumulator else torch.device("cpu")
+    allocation_started = time.perf_counter()
+    try:
+        result = torch.zeros(req_shape, dtype=torch.float32, device=accumulation_device)
+        counter = torch.zeros(counter_shape, dtype=torch.float32, device=accumulation_device)
+        if mode == "generic":
+            windowing_array = windowing_array.to(accumulation_device)
+    except RuntimeError as exc:
+        if not use_xpu_accumulator:
+            raise
+        print(f"[PERF] XPU accumulator allocation failed; falling back to CPU: {exc}")
+        try:
+            torch.xpu.synchronize(device)
+        except Exception:
+            pass
+        if hasattr(torch.xpu, "empty_cache"):
+            torch.xpu.empty_cache()
+        use_xpu_accumulator = False
+        accumulation_device = torch.device("cpu")
+        result = torch.zeros(req_shape, dtype=torch.float32)
+        counter = torch.zeros(counter_shape, dtype=torch.float32)
+        if mode == "generic":
+            windowing_array = _getWindowingArray(chunk_size, fade_size)
+    allocation_seconds = time.perf_counter() - allocation_started
+
+    use_amp_context = get_autocast_context(device, enabled=use_amp, dtype=amp_dtype)
+    transfer_seconds = 0.0
+    forward_seconds = 0.0
+    output_transfer_seconds = 0.0
+    overlap_add_seconds = 0.0
+    oom_batch_fallbacks = 0
+
+    i = 0
+    batch_data = []
+    batch_locations = []
+    if pbar and should_print:
+        progress_bar = tqdm(total=mix.shape[1], desc="Processing audio chunks", leave=False)
+    else:
+        progress_bar = None
+
+    def _is_xpu_oom(error: RuntimeError) -> bool:
+        message = str(error).lower()
+        return device.type == "xpu" and any(
+            marker in message
+            for marker in ("out of memory", "memory allocation", "allocation failed")
+        )
+
+    def _flush_batch():
+        nonlocal batch_size, transfer_seconds, forward_seconds
+        nonlocal output_transfer_seconds, overlap_add_seconds, oom_batch_fallbacks
+
+        if not batch_data:
+            return
+
+        # Keep chunk assembly on CPU and perform one transfer for the complete batch.
+        transfer_started = time.perf_counter()
+        batch_cpu = torch.stack(batch_data, dim=0)
+        try:
+            batch_device = batch_cpu.to(device)
+            transfer_seconds += time.perf_counter() - transfer_started
+
+            forward_started = time.perf_counter()
+            with use_amp_context:
+                output = model(batch_device)
+            if not isinstance(output, torch.Tensor):
+                raise TypeError(
+                    f"{model_type} inference must return a tensor, got {type(output).__name__}"
+                )
+            if output.shape[0] != len(batch_locations):
+                raise RuntimeError(
+                    f"{model_type} returned batch dimension {output.shape[0]}, "
+                    f"expected {len(batch_locations)}"
+                )
+            outputs = [output[index] for index in range(output.shape[0])]
+            forward_seconds += time.perf_counter() - forward_started
+
+        except RuntimeError as exc:
+            if not (xpu_fast and len(batch_data) > 1 and _is_xpu_oom(exc)):
+                raise
+            oom_batch_fallbacks += 1
+            print(
+                f"[PERF] XPU batch_size={len(batch_data)} ran out of memory; "
+                "retrying these chunks one by one and using batch_size=1 afterwards."
+            )
+            try:
+                torch.xpu.synchronize(device)
+            except Exception:
+                pass
+            if hasattr(torch.xpu, "empty_cache"):
+                torch.xpu.empty_cache()
+            batch_size = 1
+            outputs = []
+            for cpu_part in batch_data:
+                transfer_started_single = time.perf_counter()
+                part_device = cpu_part.unsqueeze(0).to(device)
+                transfer_seconds += time.perf_counter() - transfer_started_single
+                forward_started_single = time.perf_counter()
+                with use_amp_context:
+                    single_output = model(part_device)
+                if not isinstance(single_output, torch.Tensor) or single_output.shape[0] != 1:
+                    raise RuntimeError(f"{model_type} single-item retry returned an invalid output")
+                outputs.append(single_output[0])
+                forward_seconds += time.perf_counter() - forward_started_single
+
+        if not use_xpu_accumulator:
+            output_transfer_started = time.perf_counter()
+            outputs_for_accumulation = torch.stack(
+                [item.detach().float() for item in outputs], dim=0
+            ).cpu()
+            output_transfer_seconds += time.perf_counter() - output_transfer_started
+        else:
+            outputs_for_accumulation = [item.detach().float() for item in outputs]
+
+        overlap_started = time.perf_counter()
+        for j, (start, seg_len) in enumerate(batch_locations):
+            if mode == "generic":
+                window = windowing_array.clone()
+                if start == 0:
+                    window[:fade_size] = 1
+                if start + step >= mix.shape[1]:
+                    window[-fade_size:] = 1
+                sample_output = (
+                    outputs_for_accumulation[j]
+                    if use_xpu_accumulator
+                    else outputs_for_accumulation[j]
+                )
+                result[..., start : start + seg_len] += (
+                    sample_output[..., :seg_len].float()
+                    * window[..., :seg_len]
+                )
+                counter[..., start : start + seg_len] += window[..., :seg_len]
             else:
-                progress_bar = None
+                sample_output = outputs_for_accumulation[j]
+                result[..., start : start + seg_len] += sample_output[..., :seg_len].float()
+                counter[..., start : start + seg_len] += 1.0
+        overlap_add_seconds += time.perf_counter() - overlap_started
 
+        batch_data.clear()
+        batch_locations.clear()
+
+    try:
+        with torch.inference_mode(), use_amp_context:
             while i < mix.shape[1]:
-                # Extract chunk and apply padding if necessary
-                part = mix[:, i : i + chunk_size].to(device)
-                chunk_len = part.shape[-1]
+                part = mix[:, i : i + chunk_size]
+                chunk_len = int(part.shape[-1])
                 if mode == "generic" and chunk_len > chunk_size // 2:
                     pad_mode = "reflect"
                 else:
                     pad_mode = "constant"
-                part = nn.functional.pad(part, (0, chunk_size - chunk_len), mode=pad_mode, value=0)
-
+                part = nn.functional.pad(
+                    part,
+                    (0, chunk_size - chunk_len),
+                    mode=pad_mode,
+                    value=0,
+                )
                 batch_data.append(part)
                 batch_locations.append((i, chunk_len))
                 i += step
 
-                # Process batch if it's full or the end is reached
                 if len(batch_data) >= batch_size or i >= mix.shape[1]:
-                    arr = torch.stack(batch_data, dim=0)
-                    x = model(arr)
-
-                    if mode == "generic":
-                        window = (
-                            windowing_array.clone()
-                        )  # using clone() fixes the clicks at chunk edges when using batch_size=1
-                        if i - step == 0:  # First audio chunk, no fadein
-                            window[:fade_size] = 1
-                        elif i >= mix.shape[1]:  # Last audio chunk, no fadeout
-                            window[-fade_size:] = 1
-
-                    for j, (start, seg_len) in enumerate(batch_locations):
-                        if mode == "generic":
-                            result[..., start : start + seg_len] += x[j, ..., :seg_len].cpu() * window[..., :seg_len]
-                            counter[..., start : start + seg_len] += window[..., :seg_len]
-                        else:
-                            result[..., start : start + seg_len] += x[j, ..., :seg_len].cpu()
-                            counter[..., start : start + seg_len] += 1.0
-
-                    batch_data.clear()
-                    batch_locations.clear()
+                    _flush_batch()
 
                 if progress_bar:
                     progress_bar.update(step)
+    finally:
+        if progress_bar:
+            progress_bar.close()
 
-            if progress_bar:
-                progress_bar.close()
+    # Account for asynchronous device execution without forcing a sync after every batch.
+    if device.type == "xpu":
+        torch.xpu.synchronize(device)
+    elif device.type == "cuda":
+        torch.cuda.synchronize(device)
 
-            # Compute final estimated sources
-            estimated_sources = result / counter
-            estimated_sources = estimated_sources.cpu().numpy()
-            np.nan_to_num(estimated_sources, copy=False, nan=0.0)
+    finalize_started = time.perf_counter()
+    estimated_sources = result / counter
+    estimated_sources = estimated_sources.detach().float().cpu().numpy()
+    np.nan_to_num(estimated_sources, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
-            # Remove padding for generic mode
-            if mode == "generic":
-                if length_init > 2 * border and border > 0:
-                    estimated_sources = estimated_sources[..., border:-border]
+    if mode == "generic":
+        if length_init > 2 * border and border > 0:
+            estimated_sources = estimated_sources[..., border:-border]
+    finalize_seconds = time.perf_counter() - finalize_started
+    total_seconds = time.perf_counter() - inference_started
+    duration_seconds = float(mix.shape[-1] - (2 * border if mode == "generic" and length_init > 2 * border else 0)) / float(
+        getattr(getattr(config, "audio", None), "sample_rate", getattr(getattr(config, "training", None), "samplerate", 44100)) or 44100
+    )
+    realtime_factor = total_seconds / duration_seconds if duration_seconds > 0 else 0.0
 
-    # Return the result as a dictionary or a single array
+    if should_print:
+        print(
+            "[PERF] "
+            f"engine=generic model={model_type} profile={'fast' if xpu_fast else 'balanced'} "
+            f"device={device} batch={batch_size} amp={use_amp} amp_dtype={amp_dtype} "
+            f"xpu_accumulator={use_xpu_accumulator} accumulator_mib={accumulator_bytes / (1024 * 1024):.1f} "
+            f"oom_batch_fallbacks={oom_batch_fallbacks} chunk_s={chunk_size / max(1, int(getattr(config.audio, 'sample_rate', 44100) or 44100)):.2f} "
+            f"hop_s={step / max(1, int(getattr(config.audio, 'sample_rate', 44100) or 44100)):.2f} "
+            f"allocation_s={allocation_seconds:.3f} input_transfer_s={transfer_seconds:.3f} "
+            f"model_forward_s={forward_seconds:.3f} output_transfer_s={output_transfer_seconds:.3f} "
+            f"overlap_add_s={overlap_add_seconds:.3f} finalize_s={finalize_seconds:.3f} "
+            f"total_s={total_seconds:.3f} realtime_factor={realtime_factor:.3f}x"
+        )
+
+    # Return the result as a dictionary or a single array.
     if mode == "demucs":
         instruments = config.training.instruments
     else:
         instruments = prefer_target_instrument(config)
-
     ret_data = {k: v for k, v in zip(instruments, estimated_sources)}
 
     if mode == "demucs" and num_instruments <= 1:
         return estimated_sources
-    else:
-        return ret_data
-
+    return ret_data
 
 def initialize_model_and_device(
     model: torch.nn.Module, device_ids: List[int]
