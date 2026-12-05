@@ -89,9 +89,9 @@ def _inference_geometry(config: Any, device: Any = None) -> Tuple[int, int, int]
         os.environ.get("SURROUND_PERF_PROFILE", "balanced").strip().lower() == "fast"
         and device_obj is not None
         and device_obj.type == "xpu"
-        and model_class in ("Bandit", "DBSTIGERAdapter")
+        and model_class in ("Bandit", "DBSTIGERAdapter", "SFCLocoformerAdapter")
     )
-    if fast_profile:
+    if fast_profile and model_class in ("Bandit", "DBSTIGERAdapter"):
         sample_rate = int(getattr(config.audio, "sample_rate", 48000) or 48000)
         fast_hop_seconds = float(os.environ.get("SURROUND_FAST_HOP_SECONDS", "4.0"))
         if fast_hop_seconds <= 0:
@@ -109,7 +109,8 @@ def _inference_geometry(config: Any, device: Any = None) -> Tuple[int, int, int]
 
     batch_size = max(1, int(getattr(config.inference, "batch_size", 1) or 1))
     if fast_profile:
-        batch_size = max(1, int(os.environ.get("SURROUND_FAST_BATCH_SIZE", "2")))
+        default_fast_batch = "1" if model_class == "SFCLocoformerAdapter" else "2"
+        batch_size = max(1, int(os.environ.get("SURROUND_FAST_BATCH_SIZE", default_fast_batch)))
     batch_override = os.environ.get("SURROUND_BATCH_SIZE", "").strip()
     if batch_override:
         batch_size = int(batch_override)
@@ -438,6 +439,13 @@ def demix_bandit_v2(
             in ("1", "true", "on")
         )
     use_amp = bool(getattr(inference_config, "xpu_use_amp", inference_amp)) if device.type == "xpu" else bool(inference_amp) and device.type == "cuda"
+    if device.type == "xpu" and profile_fast:
+        if getattr(config, "cls", "") == "SFCLocoformerAdapter":
+            # The supplied SFC-LoCoformer preset explicitly defaults to FP32.
+            # Keep that conservative precision unless the user opts into XPU AMP.
+            use_amp = os.environ.get("SURROUND_FAST_SFC_XPU_AMP", "0").strip().lower() in ("1", "true", "on")
+        else:
+            use_amp = os.environ.get("SURROUND_FAST_XPU_AMP", "1").strip().lower() in ("1", "true", "on")
 
     if use_xpu_gru_precompute:
         fallback_reason = None
