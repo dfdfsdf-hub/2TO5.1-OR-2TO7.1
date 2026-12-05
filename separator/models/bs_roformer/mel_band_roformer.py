@@ -532,6 +532,10 @@ class MelBandRoformer(Module):
 
         device = raw_audio.device
 
+        # Activation checkpointing is for backward recomputation during training.
+        # Do not retain its wrapper overhead in inference mode.
+        use_checkpoint = self.use_torch_checkpoint and self.training and torch.is_grad_enabled()
+
         if raw_audio.ndim == 2:
             raw_audio = rearrange(raw_audio, 'b t -> b 1 t')
 
@@ -568,7 +572,7 @@ class MelBandRoformer(Module):
 
         x = rearrange(x, 'b f t c -> b t (f c)')
 
-        if self.use_torch_checkpoint:
+        if use_checkpoint:
             x = checkpoint(self.band_split, x, use_reentrant=False)
         else:
             x = self.band_split(x)
@@ -582,7 +586,7 @@ class MelBandRoformer(Module):
                 linear_transformer, time_transformer, freq_transformer = transformer_block
 
                 x, ft_ps = pack([x], 'b * d')
-                if self.use_torch_checkpoint:
+                if use_checkpoint:
                     x = checkpoint(linear_transformer, x, use_reentrant=False)
                 else:
                     x = linear_transformer(x)
@@ -598,7 +602,7 @@ class MelBandRoformer(Module):
             x = rearrange(x, 'b t f d -> b f t d')
             x, ps = pack([x], '* t d')
 
-            if self.use_torch_checkpoint:
+            if use_checkpoint:
                 x = checkpoint(time_transformer, x, use_reentrant=False)
             else:
                 x = time_transformer(x)
@@ -607,7 +611,7 @@ class MelBandRoformer(Module):
             x = rearrange(x, 'b f t d -> b t f d')
             x, ps = pack([x], '* f d')
 
-            if self.use_torch_checkpoint:
+            if use_checkpoint:
                 x = checkpoint(freq_transformer, x, use_reentrant=False)
             else:
                 x = freq_transformer(x)
@@ -618,7 +622,7 @@ class MelBandRoformer(Module):
                 store[i] = x
 
         num_stems = len(self.mask_estimators)
-        if self.use_torch_checkpoint:
+        if use_checkpoint:
             masks = torch.stack([checkpoint(fn, x, use_reentrant=False) for fn in self.mask_estimators], dim=1)
         else:
             masks = torch.stack([fn(x) for fn in self.mask_estimators], dim=1)
@@ -631,7 +635,9 @@ class MelBandRoformer(Module):
         # complex number multiplication
 
         stft_repr = torch.view_as_complex(stft_repr)
-        masks = torch.view_as_complex(masks)
+        # Keep complex reconstruction components in FP32 when model projections
+        # were executed under FP16/BF16 autocast.
+        masks = torch.view_as_complex(masks.float())
 
         masks = masks.type(stft_repr.dtype)
 
