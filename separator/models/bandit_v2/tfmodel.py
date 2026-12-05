@@ -178,7 +178,12 @@ class SeqBandModellingModule(TimeFrequencyModellingModule):
                 zf = sbm_f(z.transpose(1, 2))  # (batch, n_time, n_bands, emb_dim)
                 z = zt + zf.transpose(1, 2)
         else:
-            z = checkpoint_sequential(self.seqband, self.n_modules, z, use_reentrant=False)
+            # Activation checkpointing is a training-memory optimization. In inference
+            # there are no gradients to recompute, so bypass its wrapper overhead.
+            if torch.is_inference_mode_enabled() or not torch.is_grad_enabled():
+                z = self.seqband(z)
+            else:
+                z = checkpoint_sequential(self.seqband, self.n_modules, z, use_reentrant=False)
 
         q = z
         return q  # (batch, n_bands, n_time, emb_dim)
