@@ -157,7 +157,6 @@ def demix(  # noqa: C901
             windowing_array = _getWindowingArray(chunk_size, fade_size)
     allocation_seconds = time.perf_counter() - allocation_started
 
-    use_amp_context = get_autocast_context(device, enabled=use_amp, dtype=amp_dtype)
     transfer_seconds = 0.0
     forward_seconds = 0.0
     output_transfer_seconds = 0.0
@@ -179,6 +178,27 @@ def demix(  # noqa: C901
             for marker in ("out of memory", "memory allocation", "allocation failed")
         )
 
+    def _run_model(batch_device: torch.Tensor) -> torch.Tensor:
+        nonlocal use_amp
+        try:
+            with get_autocast_context(device, enabled=use_amp, dtype=amp_dtype):
+                return model(batch_device)
+        except RuntimeError as exc:
+            # Different model families expose different XPU AMP operator support.
+            # Retry once in FP32 for non-OOM AMP/runtime incompatibilities, then
+            # keep FP32 for the remaining chunks in this file.
+            if not (xpu_fast and use_amp and not _is_xpu_oom(exc)):
+                raise
+            print(
+                f"[PERF] {model_type} XPU AMP forward failed; retrying this file in FP32: {exc}"
+            )
+            try:
+                torch.xpu.synchronize(device)
+            except Exception:
+                pass
+            use_amp = False
+            return model(batch_device)
+
     def _flush_batch():
         nonlocal batch_size, transfer_seconds, forward_seconds
         nonlocal output_transfer_seconds, overlap_add_seconds, oom_batch_fallbacks
@@ -194,7 +214,7 @@ def demix(  # noqa: C901
             transfer_seconds += time.perf_counter() - transfer_started
 
             forward_started = time.perf_counter()
-            output = model(batch_device)
+            output = _run_model(batch_device)
             if not isinstance(output, torch.Tensor):
                 raise TypeError(
                     f"{model_type} inference must return a tensor, got {type(output).__name__}"
@@ -228,7 +248,7 @@ def demix(  # noqa: C901
                 part_device = cpu_part.unsqueeze(0).to(device)
                 transfer_seconds += time.perf_counter() - transfer_started_single
                 forward_started_single = time.perf_counter()
-                single_output = model(part_device)
+                single_output = _run_model(part_device)
                 if not isinstance(single_output, torch.Tensor) or single_output.shape[0] != 1:
                     raise RuntimeError(f"{model_type} single-item retry returned an invalid output")
                 outputs.append(single_output[0])
@@ -271,7 +291,7 @@ def demix(  # noqa: C901
         batch_locations.clear()
 
     try:
-        with torch.inference_mode(), use_amp_context:
+        with torch.inference_mode():
             while i < mix.shape[1]:
                 part = mix[:, i : i + chunk_size]
                 chunk_len = int(part.shape[-1])
