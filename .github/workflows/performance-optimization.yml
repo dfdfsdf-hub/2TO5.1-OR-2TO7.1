@@ -2,12 +2,14 @@ name: Build Performance Optimization Patch
 
 on:
   push:
-    branches: [feature/intel-xpu, feature/intel-xpu-fast-profile]
+    branches: [feature/intel-xpu, feature/intel-xpu-fast-profile, feature/intel-xpu-all-models]
     paths:
       - "web_mixer.py"
       - "separator/inference.py"
       - "separator/utils/bandit_inference.py"
       - "separator/models/bandit_v2/**"
+      - "separator/models/bs_roformer/**"
+      - "separator/utils/model_utils.py"
       - "separator/configs/dbs_tiger_dnr_config.yaml"
       - "separator/configs/bandit_v2_multi_config.yaml"
       - "frontend/**"
@@ -46,7 +48,7 @@ jobs:
       - name: Compile-check Python
         shell: pwsh
         run: |
-          python -c "from pathlib import Path; files=['web_mixer.py','separator/inference.py','separator/utils/bandit_inference.py','separator/models/bandit_v2/tfmodel.py','separator/models/bandit_v2/bandsplit.py','separator/models/bandit_v2/maskestim.py']; [compile(Path(p).read_text(encoding='utf-8-sig'),p,'exec') for p in files]; print('Python syntax: PASS')"
+          python -c "from pathlib import Path; files=['web_mixer.py','separator/inference.py','separator/utils/model_utils.py','separator/utils/bandit_inference.py','separator/models/bandit_v2/tfmodel.py','separator/models/bandit_v2/bandsplit.py','separator/models/bandit_v2/maskestim.py','separator/models/bs_roformer/bs_roformer.py','separator/models/bs_roformer/attend.py']; [compile(Path(p).read_text(encoding='utf-8-sig'),p,'exec') for p in files]; print('Python syntax: PASS')"
       - name: Validate optimization config
         shell: pwsh
         run: |
@@ -54,6 +56,8 @@ jobs:
           $bandit = Get-Content "separator/configs/bandit_v2_multi_config.yaml" -Raw
           if ($dbs -notmatch "xpu_use_amp:\s*true" -or $dbs -notmatch "xpu_amp_dtype:\s*float16") { throw "DBS FP16 config missing" }
           if ($bandit -notmatch "xpu_gru_precompute:\s*true" -or $bandit -notmatch "hop_size:\s*96000") { throw "Bandit optimization config missing" }
+          $bsrofo = Get-Content "separator/configs/BS-Rofo-SW-Fixed.yaml" -Raw
+          if ($bsrofo -notmatch "flash_attn:\s*true" -or $bsrofo -notmatch "use_amp:\s*true") { throw "BS-Roformer SDPA/AMP config missing" }
       - name: Assemble update-only ZIP
         shell: pwsh
         run: |
@@ -63,6 +67,9 @@ jobs:
             "web_mixer.py",
             "separator/inference.py",
             "separator/utils/bandit_inference.py",
+            "separator/utils/model_utils.py",
+            "separator/models/bs_roformer/bs_roformer.py",
+            "separator/models/bs_roformer/attend.py",
             "separator/models/bandit_v2/tfmodel.py",
             "separator/models/bandit_v2/bandsplit.py",
             "separator/models/bandit_v2/maskestim.py",
@@ -106,17 +113,30 @@ jobs:
               .\start.bat
           - To return to Balanced in the same terminal:
               Remove-Item Env:SURROUND_PERF_PROFILE -ErrorAction SilentlyContinue
-          - Fast profile applies only on Intel XPU and only to Bandit v2 / DBS-TIGER:
-            batch_size=2, 4-second hop, and budget-limited XPU overlap-add (default cap 512 MiB).
-          - Set SURROUND_FAST_BATCH_SIZE or SURROUND_FAST_HOP_SECONDS to override those defaults.
-          - Set SURROUND_XPU_OVERLAP_ADD=off to disable XPU accumulation; set
-            SURROUND_XPU_OVERLAP_ADD_MAX_MB to adjust its memory budget.
-          - Fast profile disables the experimental fused GRU by default and benchmarks
+          - Fast profile applies to all model types routed through the shared inference engine,
+            including BS-Roformer, MelBandRoformer, MDX23C, HTDemucs, SCNet, Apollo, Conformer,
+            and other registered generic models. It uses configurable batch size (default 2),
+            XPU AMP (default FP16), and budget-limited XPU output accumulation (default cap 512 MiB).
+          - Fast profile also covers Bandit v2, DBS-TIGER and SFC-LoCoformer through their
+            dedicated chunked engine. Bandit v2 / DBS-TIGER use a 4-second hop by default;
+            SFC-LoCoformer retains its configured hop and conservative batch size 1.
+          - Set SURROUND_FAST_BATCH_SIZE or SURROUND_FAST_HOP_SECONDS to override supported defaults.
+          - Set SURROUND_FAST_XPU_AMP=0 to disable generic XPU AMP; choose FP16/BF16 with
+            SURROUND_FAST_XPU_AMP_DTYPE. SFC-LoCoformer AMP is opt-in via
+            SURROUND_FAST_SFC_XPU_AMP=1 because its shipped preset is FP32.
+          - Set SURROUND_XPU_OUTPUT_ACCUMULATOR=off to disable generic-model XPU accumulation;
+            set SURROUND_XPU_OUTPUT_MAX_MB to adjust its memory budget.
+          - Set SURROUND_XPU_OVERLAP_ADD=off to disable the DnR engine's XPU overlap-add;
+            set SURROUND_XPU_OVERLAP_ADD_MAX_MB to adjust that memory budget.
+          - Fast profile disables the experimental Bandit fused GRU by default and benchmarks
             native GRU + FP16 AMP. Set SURROUND_FAST_XPU_GRU_PRECOMPUTE=1 to opt in.
-          - Bandit v2 inference bypasses activation-checkpoint wrappers when gradients are off.
+          - Bandit v2 and BS-Roformer bypass activation-checkpoint wrappers during inference.
+          - BS-Roformer keeps attention on PyTorch SDPA; XPU runtime dispatch selects its
+            supported attention backend. FP16/BF16 mask outputs are converted to FP32 before
+            complex reconstruction.
 
-          The larger hop reduces overlap and can affect boundary quality. Compare speech,
-          music transients, explosions, and scene transitions before using Fast for final work.
+          Larger hops reduce overlap and can affect boundary quality. Compare speech,
+          music transients, vocals, and scene transitions before using Fast for final work.
           GitHub Actions checks Python syntax, frontend build, and the generated installer
           under Windows PowerShell 5.1. Hosted Actions workers do not have Intel Arc hardware;
           real speed, FP16 stability and audio quality must be validated on the target laptop.
